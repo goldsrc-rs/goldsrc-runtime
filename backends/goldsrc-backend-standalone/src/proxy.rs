@@ -337,18 +337,19 @@ pub fn populate_new_dll_table(new_dll_table: *mut std::ffi::c_void) -> bool {
     if new_dll_table.is_null() {
         return false;
     }
-    if let Some(guard) = PROXY.get() {
-        if guard.loaded && guard.has_new_dll_funcs {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    &guard.new_dll_funcs,
-                    new_dll_table as *mut NEW_DLL_FUNCTIONS,
-                    1,
-                );
-            }
-            log::trace!(target: log_targets::PROXY, "Successfully copied real NEW_DLL_FUNCTIONS to engine table!");
-            return true;
+    if let Some(guard) = PROXY.get()
+        && guard.loaded
+        && guard.has_new_dll_funcs
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &guard.new_dll_funcs,
+                new_dll_table as *mut NEW_DLL_FUNCTIONS,
+                1,
+            );
         }
+        log::trace!(target: log_targets::PROXY, "Successfully copied real NEW_DLL_FUNCTIONS to engine table!");
+        return true;
     }
     false
 }
