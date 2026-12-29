@@ -103,7 +103,10 @@ impl<S: StorageBackend> OutboundNetRingQueue<S> {
             };
             let slice = &grant[..];
 
-            let header = unsafe { *(slice.as_ptr() as *const QueuedNetMessageHeader) };
+            // SAFETY: Ring buffer bytes may not be 8-byte aligned after arbitrary payload lengths.
+            let header = unsafe {
+                core::ptr::read_unaligned(slice.as_ptr() as *const QueuedNetMessageHeader)
+            };
             let total_size = QueuedNetMessageHeader::SIZE + (header.payload_len as usize);
 
             if slice.len() < total_size {
