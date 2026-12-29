@@ -31,16 +31,44 @@ pub fn register_user_msg_id(name: &str, id: i32) {
 static ACTIVE_MSG_TYPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static ACTIVE_MSG_DEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static ACTIVE_MSG_RECEIVER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static ACTIVE_MSG_STRINGS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static ACTIVE_MSG_BYTES: LazyLock<Mutex<Vec<u8>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+// Fast-path caches for canonical GoldSrc user message IDs (0 = uncached).
+static MSG_ID_SAY_TEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MSG_ID_TEXT_MSG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MSG_ID_SHOW_MENU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MSG_ID_HEALTH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MSG_ID_SCREEN_FADE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[inline]
+fn cached_msg_id_slot(name: &str) -> Option<&'static std::sync::atomic::AtomicI32> {
+    match name {
+        "SayText" => Some(&MSG_ID_SAY_TEXT),
+        "TextMsg" => Some(&MSG_ID_TEXT_MSG),
+        "ShowMenu" => Some(&MSG_ID_SHOW_MENU),
+        "Health" => Some(&MSG_ID_HEALTH),
+        "ScreenFade" => Some(&MSG_ID_SCREEN_FADE),
+        _ => None,
+    }
+}
 
 impl EngineMessages for EngineBackend {
     fn reg_user_msg(&self, name: &str, size: i32) -> i32 {
+        if let Some(slot) = cached_msg_id_slot(name) {
+            let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
+            if cached > 0 && cached != 255 {
+                return cached;
+            }
+        }
+
         if let Ok(map) = USER_MSG_REGISTRY.read()
             && let Some(&id) = map.get(name)
             && id > 0
             && id != 255
         {
+            if let Some(slot) = cached_msg_id_slot(name) {
+                slot.store(id, std::sync::atomic::Ordering::Relaxed);
+            }
             return id;
         }
 
@@ -48,6 +76,9 @@ impl EngineMessages for EngineBackend {
             let id = resolver(name);
             if id > 0 && id != 255 {
                 register_user_msg_id(name, id);
+                if let Some(slot) = cached_msg_id_slot(name) {
+                    slot.store(id, std::sync::atomic::Ordering::Relaxed);
+                }
                 return id;
             }
         }
@@ -62,6 +93,9 @@ impl EngineMessages for EngineBackend {
 
         if engine_id > 0 && engine_id != 255 {
             register_user_msg_id(name, engine_id);
+            if let Some(slot) = cached_msg_id_slot(name) {
+                slot.store(engine_id, std::sync::atomic::Ordering::Relaxed);
+            }
             return engine_id;
         }
 
@@ -81,9 +115,6 @@ impl EngineMessages for EngineBackend {
             edict_index.unwrap_or(0),
             std::sync::atomic::Ordering::Relaxed,
         );
-        if let Ok(mut list) = ACTIVE_MSG_STRINGS.lock() {
-            list.clear();
-        }
         if let Ok(mut list) = ACTIVE_MSG_BYTES.lock() {
             list.clear();
         }
@@ -114,9 +145,6 @@ impl EngineMessages for EngineBackend {
         let msg_type = ACTIVE_MSG_TYPE.swap(0, std::sync::atomic::Ordering::Relaxed);
         let _msg_dest = ACTIVE_MSG_DEST.swap(0, std::sync::atomic::Ordering::Relaxed);
         let _receiver = ACTIVE_MSG_RECEIVER.swap(0, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut list) = ACTIVE_MSG_STRINGS.lock() {
-            list.clear();
-        }
         let payload = if let Ok(mut list) = ACTIVE_MSG_BYTES.lock() {
             std::mem::take(&mut *list)
         } else {
@@ -212,30 +240,36 @@ impl EngineMessages for EngineBackend {
     }
 
     fn write_string(&self, val: &str) {
-        if ACTIVE_MSG_TYPE.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            if let Ok(mut list) = ACTIVE_MSG_STRINGS.lock() {
-                list.push(val.to_string());
-            }
-            if let Ok(mut list) = ACTIVE_MSG_BYTES.lock() {
-                list.extend_from_slice(val.as_bytes());
-                list.push(0);
-            }
+        if ACTIVE_MSG_TYPE.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && let Ok(mut list) = ACTIVE_MSG_BYTES.lock()
+        {
+            list.extend_from_slice(val.as_bytes());
+            list.push(0);
         }
 
-        unsafe {
-            let clean = val.replace('\0', "");
-            let safe = if clean.len() > 500 {
-                let mut end = 500;
-                while end > 0 && !clean.is_char_boundary(end) {
-                    end -= 1;
-                }
-                &clean[..end]
-            } else {
-                &clean
-            };
-            if let Ok(cstr) = std::ffi::CString::new(safe) {
-                call_engfunc!((self.engfuncs)().pfnWriteString, cstr.as_ptr());
+        // Strip interior NUL bytes and truncate at UTF-8 boundary into a stack buffer (0 heap allocs).
+        let mut stack_buf = [0u8; 501];
+        let mut len = 0usize;
+        for b in val.bytes() {
+            if b == 0 {
+                continue;
             }
+            if len >= 500 {
+                break;
+            }
+            stack_buf[len] = b;
+            len += 1;
+        }
+        while len > 0 && core::str::from_utf8(&stack_buf[..len]).is_err() {
+            len -= 1;
+        }
+        stack_buf[len] = 0;
+
+        unsafe {
+            call_engfunc!(
+                (self.engfuncs)().pfnWriteString,
+                stack_buf.as_ptr() as *const std::ffi::c_char
+            );
         }
     }
 

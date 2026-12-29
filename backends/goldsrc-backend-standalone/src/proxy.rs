@@ -38,7 +38,11 @@ pub struct GameDllProxy {
     pub loaded: bool,
 }
 
-static PROXY: OnceLock<std::sync::Mutex<GameDllProxy>> = OnceLock::new();
+// SAFETY: `GameDllProxy` is write-once inside `OnceLock` and its function pointer tables
+// (`dll_funcs`, `new_dll_funcs`) are never mutated after initialization.
+unsafe impl Sync for GameDllProxy {}
+
+static PROXY: OnceLock<GameDllProxy> = OnceLock::new();
 
 /// Ensure the real game DLL is loaded and its function tables are populated.
 pub fn ensure_loaded() -> bool {
@@ -62,7 +66,7 @@ pub fn ensure_loaded() -> bool {
                 "Successfully loaded real GameDLL from \"{}\"",
                 norm_path
             );
-            let _ = PROXY.set(std::sync::Mutex::new(proxy));
+            let _ = PROXY.set(proxy);
             true
         }
         Err(e) => {
@@ -101,8 +105,7 @@ pub unsafe fn forward_give_fnptrs_to_dll(engfuncs: *mut enginefuncs_t, globals: 
         return;
     }
     ensure_loaded();
-    if let Some(proxy_lock) = PROXY.get() {
-        let guard = proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(guard) = PROXY.get() {
         // SAFETY: guard._lib is a loaded GameDLL library and "GiveFnptrsToDll\0" is a standard HLSDK export.
         let give_fns: Result<
             libloading::Symbol<unsafe extern "system" fn(*mut enginefuncs_t, *mut globalvars_t)>,
@@ -316,8 +319,7 @@ pub fn populate_dll_table(dll_table: *mut DLL_FUNCTIONS) {
     if dll_table.is_null() {
         return;
     }
-    if let Some(lock) = PROXY.get() {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(guard) = PROXY.get() {
         if guard.loaded {
             unsafe {
                 std::ptr::copy_nonoverlapping(&guard.dll_funcs, dll_table, 1);
@@ -335,19 +337,19 @@ pub fn populate_new_dll_table(new_dll_table: *mut std::ffi::c_void) -> bool {
     if new_dll_table.is_null() {
         return false;
     }
-    if let Some(lock) = PROXY.get() {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.loaded && guard.has_new_dll_funcs {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    &guard.new_dll_funcs,
-                    new_dll_table as *mut NEW_DLL_FUNCTIONS,
-                    1,
-                );
-            }
-            log::trace!(target: log_targets::PROXY, "Successfully copied real NEW_DLL_FUNCTIONS to engine table!");
-            return true;
+    if let Some(guard) = PROXY.get()
+        && guard.loaded
+        && guard.has_new_dll_funcs
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &guard.new_dll_funcs,
+                new_dll_table as *mut NEW_DLL_FUNCTIONS,
+                1,
+            );
         }
+        log::trace!(target: log_targets::PROXY, "Successfully copied real NEW_DLL_FUNCTIONS to engine table!");
+        return true;
     }
     false
 }
@@ -361,10 +363,9 @@ pub fn forward_server_activate(
     if edict_list.is_null() || edict_count <= 0 || client_max < 0 {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnServerActivate
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnServerActivate);
     if let Some(f) = func {
         // SAFETY: edict_list is non-null and edict_count is positive. f is a valid GameDLL function pointer.
         unsafe { f(edict_list, edict_count, client_max) };
@@ -373,10 +374,9 @@ pub fn forward_server_activate(
 
 /// Forward a server deactivate call to the real game DLL if loaded.
 pub fn forward_server_deactivate() {
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnServerDeactivate
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnServerDeactivate);
     if let Some(f) = func {
         // SAFETY: f is a valid GameDLL function pointer taking no arguments.
         unsafe { f() };
@@ -388,10 +388,7 @@ pub fn forward_spawn(edict: *mut goldsrc_sys::edict_t) -> i32 {
     if !is_valid_edict(edict) {
         return 0;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSpawn
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnSpawn);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) }
@@ -402,8 +399,7 @@ pub fn forward_spawn(edict: *mut goldsrc_sys::edict_t) -> i32 {
 
 /// Returns the real GameDLL `DispatchSpawn` pointer, if the DLL is loaded.
 pub fn real_dispatch_spawn() -> Option<unsafe extern "C" fn(*mut goldsrc_sys::edict_t) -> i32> {
-    PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    PROXY.get().and_then(|guard| {
         if guard.loaded {
             guard.dll_funcs.pfnSpawn
         } else {
@@ -415,8 +411,7 @@ pub fn real_dispatch_spawn() -> Option<unsafe extern "C" fn(*mut goldsrc_sys::ed
 /// Returns the real GameDLL `Touch` pointer, if the DLL is loaded.
 pub fn real_touch()
 -> Option<unsafe extern "C" fn(*mut goldsrc_sys::edict_t, *mut goldsrc_sys::edict_t)> {
-    PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    PROXY.get().and_then(|guard| {
         if guard.loaded {
             guard.dll_funcs.pfnTouch
         } else {
@@ -428,8 +423,7 @@ pub fn real_touch()
 /// Returns the real GameDLL `KeyValue` pointer, if the DLL is loaded.
 pub fn real_key_value()
 -> Option<unsafe extern "C" fn(*mut goldsrc_sys::edict_t, *mut goldsrc_sys::KeyValueData)> {
-    PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    PROXY.get().and_then(|guard| {
         if guard.loaded {
             guard.dll_funcs.pfnKeyValue
         } else {
@@ -448,10 +442,9 @@ pub fn forward_client_connect(
     if !is_valid_edict(edict) || name.is_null() || address.is_null() || reject_reason.is_null() {
         return 0 as goldsrc_sys::qboolean;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnClientConnect
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnClientConnect);
     if let Some(f) = func {
         // SAFETY: All pointer arguments are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict, name, address, reject_reason) }
@@ -465,10 +458,9 @@ pub fn forward_client_disconnect(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnClientDisconnect
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnClientDisconnect);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -480,10 +472,9 @@ pub fn forward_client_command(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnClientCommand
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnClientCommand);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -492,10 +483,7 @@ pub fn forward_client_command(edict: *mut goldsrc_sys::edict_t) {
 
 /// Forward a game init call to the real game DLL if loaded.
 pub fn forward_game_init() {
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnGameInit
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnGameInit);
     if let Some(f) = func {
         // SAFETY: f is a valid GameDLL function pointer taking no arguments.
         unsafe { f() };
@@ -504,10 +492,7 @@ pub fn forward_game_init() {
 
 /// Forward a start frame call to the real game DLL if loaded.
 pub fn forward_start_frame() {
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnStartFrame
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnStartFrame);
     if let Some(f) = func {
         // SAFETY: f is a valid GameDLL function pointer taking no arguments.
         unsafe { f() };
@@ -519,10 +504,9 @@ pub fn forward_player_pre_think(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnPlayerPreThink
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnPlayerPreThink);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -534,10 +518,9 @@ pub fn forward_player_post_think(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnPlayerPostThink
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnPlayerPostThink);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -553,10 +536,7 @@ pub fn forward_cmd_start(
     if !is_valid_edict(player) || cmd.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnCmdStart
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnCmdStart);
     if let Some(f) = func {
         // SAFETY: player and cmd are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(player, cmd, random_seed) };
@@ -568,10 +548,7 @@ pub fn forward_cmd_end(player: *const goldsrc_sys::edict_t) {
     if !is_valid_edict(player) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnCmdEnd
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnCmdEnd);
     if let Some(f) = func {
         // SAFETY: player is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(player) };
@@ -591,10 +568,9 @@ pub fn forward_add_to_full_pack(
     if state.is_null() || !is_valid_edict(ent) || !is_valid_edict(host) {
         return -1;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnAddToFullPack
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnAddToFullPack);
     if let Some(f) = func {
         // SAFETY: state, ent and host are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(state, e, ent, host, hostflags, player, pset) }
@@ -608,10 +584,7 @@ pub fn forward_client_kill(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnClientKill
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnClientKill);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -626,10 +599,7 @@ pub fn forward_touch(
     if !is_valid_edict(pent_touched) || !is_valid_edict(pent_other) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnTouch
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnTouch);
     if let Some(f) = func {
         // SAFETY: Both edicts are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(pent_touched, pent_other) };
@@ -641,10 +611,7 @@ pub fn forward_use(pent_used: *mut goldsrc_sys::edict_t, pent_other: *mut goldsr
     if !is_valid_edict(pent_used) || !is_valid_edict(pent_other) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnUse
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnUse);
     if let Some(f) = func {
         // SAFETY: Both edicts are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(pent_used, pent_other) };
@@ -656,10 +623,9 @@ pub fn forward_client_put_in_server(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnClientPutInServer
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnClientPutInServer);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -674,10 +640,9 @@ pub fn forward_client_user_info_changed(
     if !is_valid_edict(edict) || infobuffer.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnClientUserInfoChanged
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnClientUserInfoChanged);
     if let Some(f) = func {
         // SAFETY: edict and infobuffer are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict, infobuffer) };
@@ -689,10 +654,7 @@ pub fn forward_think(pent: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(pent) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnThink
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnThink);
     if let Some(f) = func {
         // SAFETY: pent is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(pent) };
@@ -707,10 +669,7 @@ pub fn forward_blocked(
     if !is_valid_edict(pent_blocked) || !is_valid_edict(pent_other) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnBlocked
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnBlocked);
     if let Some(f) = func {
         // SAFETY: Both edicts are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(pent_blocked, pent_other) };
@@ -722,10 +681,7 @@ pub fn forward_key_value(pent: *mut goldsrc_sys::edict_t, pkvd: *mut goldsrc_sys
     if !is_valid_edict(pent) || pkvd.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnKeyValue
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnKeyValue);
     if let Some(f) = func {
         // SAFETY: pent and pkvd are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(pent, pkvd) };
@@ -737,10 +693,7 @@ pub fn forward_set_abs_box(pent: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(pent) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSetAbsBox
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnSetAbsBox);
     if let Some(f) = func {
         // SAFETY: pent is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(pent) };
@@ -756,10 +709,9 @@ pub fn forward_update_client_data(
     if !is_valid_edict(ent) || cd.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnUpdateClientData
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnUpdateClientData);
     if let Some(f) = func {
         // SAFETY: ent and cd are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(ent, sendweapons, cd) };
@@ -771,10 +723,9 @@ pub fn forward_spectator_connect(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSpectatorConnect
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnSpectatorConnect);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -786,10 +737,9 @@ pub fn forward_spectator_disconnect(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSpectatorDisconnect
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnSpectatorDisconnect);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -801,10 +751,9 @@ pub fn forward_spectator_think(edict: *mut goldsrc_sys::edict_t) {
     if !is_valid_edict(edict) {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSpectatorThink
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnSpectatorThink);
     if let Some(f) = func {
         // SAFETY: edict is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(edict) };
@@ -816,10 +765,7 @@ pub fn forward_sys_error(error_string: *const std::ffi::c_char) {
     if error_string.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSys_Error
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnSys_Error);
     if let Some(f) = func {
         // SAFETY: error_string is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(error_string) };
@@ -831,10 +777,7 @@ pub fn forward_pm_move(ppmove: *mut goldsrc_sys::playermove_s, server: goldsrc_s
     if ppmove.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnPM_Move
-    });
+    let func = PROXY.get().and_then(|guard| guard.dll_funcs.pfnPM_Move);
     if let Some(f) = func {
         // SAFETY: ppmove is verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(ppmove, server) };
@@ -851,10 +794,9 @@ pub fn forward_setup_visibility(
     if !is_valid_edict(view_entity) || !is_valid_edict(client) || pvs.is_null() || pas.is_null() {
         return;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnSetupVisibility
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnSetupVisibility);
     if let Some(f) = func {
         // SAFETY: All pointers are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(view_entity, client, pvs, pas) };
@@ -870,10 +812,9 @@ pub fn forward_inconsistent_file(
     if !is_valid_edict(player) || filename.is_null() {
         return 0;
     }
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnInconsistentFile
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnInconsistentFile);
     if let Some(f) = func {
         // SAFETY: player and filename are verified non-null. f is a valid GameDLL function pointer.
         unsafe { f(player, filename, disconnect_message) }
@@ -884,10 +825,9 @@ pub fn forward_inconsistent_file(
 
 /// Forward an allow lag compensation call to the real game DLL if loaded.
 pub fn forward_allow_lag_compensation() -> std::os::raw::c_int {
-    let func = PROXY.get().and_then(|lock| {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dll_funcs.pfnAllowLagCompensation
-    });
+    let func = PROXY
+        .get()
+        .and_then(|guard| guard.dll_funcs.pfnAllowLagCompensation);
     if let Some(f) = func {
         // SAFETY: f is a valid GameDLL function pointer taking no arguments.
         unsafe { f() }
@@ -915,8 +855,7 @@ pub unsafe fn forward_server_get_blending_interface(
         return 0;
     }
     ensure_loaded();
-    let func = PROXY.get().and_then(|proxy_lock| {
-        let guard = proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let func = PROXY.get().and_then(|guard| {
         // SAFETY: guard._lib is a loaded GameDLL library.
         let func: Result<
             libloading::Symbol<
@@ -949,8 +888,7 @@ pub unsafe fn forward_entity(name: &str, pev: *mut goldsrc_sys::entvars_t) {
         return;
     }
     ensure_loaded();
-    let func = PROXY.get().and_then(|proxy_lock| {
-        let guard = proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let func = PROXY.get().and_then(|guard| {
         let mut name_bytes = name.as_bytes().to_vec();
         name_bytes.push(0);
         // SAFETY: guard._lib is loaded; name_bytes is a null-terminated C-string.
@@ -976,8 +914,7 @@ pub unsafe fn forward_create_interface(
         return std::ptr::null_mut();
     }
     ensure_loaded();
-    let func = PROXY.get().and_then(|proxy_lock| {
-        let guard = proxy_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let func = PROXY.get().and_then(|guard| {
         // SAFETY: guard._lib is a loaded GameDLL library.
         let func: Result<
             libloading::Symbol<
